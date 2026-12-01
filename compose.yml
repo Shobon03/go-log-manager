@@ -1,0 +1,40 @@
+services:
+    db:
+        image: postgres:19-alpine
+        restart: always
+        shm_size: 1gb
+        ports:
+            - 5432:5432
+        volumes:
+            - postgres_data:/var/lib/postgresql
+        environment:
+            POSTGRES_USER: admin
+            POSTGRES_PASSWORD: admin
+            POSTGRES_DB: go_log_manager
+        healthcheck:
+            test: ["CMD", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+            interval: 5s
+            timeout: 5s
+            retries: 5
+            start_period: 10s
+        command:
+            - "postgres"
+            - "-c"
+            - "shared_buffers=512MB"
+            - "-c"
+            - "work_mem=32MB"
+            - "-c"
+            - "maintenance_work_mem=256MB"
+            - "-c"
+            - "effective_cache_size=2GB"
+            - "-c"
+            - "max_wal_size=2GB"
+            - "-c"
+            - "checkpoint_completion_target=0.9"
+            - "-c"
+            - "random_page_cost=1.1"
+            - "-c"
+            - "synchronous_commit=off"
+
+volumes:
+    postgres_data:
