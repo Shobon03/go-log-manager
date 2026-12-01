@@ -102,6 +102,7 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 		from, err := time.Parse(time.RFC3339, q.Get("from"))
 		if err != nil {
 			http.Error(w, "invalid 'from' time", http.StatusBadRequest)
+			return
 		}
 
 		filter.From = &from
@@ -111,6 +112,7 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 		to, err := time.Parse(time.RFC3339, q.Get("to"))
 		if err != nil {
 			http.Error(w, "invalid 'to' time", http.StatusBadRequest)
+			return
 		}
 
 		filter.To = &to
@@ -120,6 +122,7 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 		cursor, err := uuid.Parse(q.Get("cursor"))
 		if err != nil {
 			http.Error(w, "invalid 'cursor'", http.StatusBadRequest)
+			return
 		}
 
 		filter.Cursor = cursor
@@ -129,6 +132,7 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 		limit, err := strconv.Atoi(q.Get("limit"))
 		if err != nil {
 			http.Error(w, "invalid 'limit'", http.StatusBadRequest)
+			return
 		}
 
 		filter.Limit = limit
