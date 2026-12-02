@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"encoding/base64"
 	"errors"
 	"strings"
 	"time"
@@ -20,7 +21,12 @@ const (
 )
 
 func (l LogLevel) Normalize() LogLevel {
-	return LogLevel(strings.ToUpper(strings.TrimSpace(string(l))))
+	switch l {
+	case LevelDebug, LevelInfo, LevelWarn, LevelError, LevelFatal:
+		return l
+	default:
+		return LogLevel(strings.ToUpper(strings.TrimSpace(string(l))))
+	}
 }
 
 func (l LogLevel) IsValid() bool {
@@ -43,10 +49,13 @@ type LogEntry struct {
 }
 
 var (
-	ErrEmptyService = errors.New("service is empty")
-	ErrEmptyMessage = errors.New("message is empty")
-	ErrInvalidLevel = errors.New("level is invalid")
+	ErrEmptyService        = errors.New("service is empty")
+	ErrEmptyMessage        = errors.New("message is empty")
+	ErrInvalidLevel        = errors.New("level is invalid")
+	ErrInvalidCursorFormat = errors.New("invalid cursor format")
 )
+
+var emptyMetadata = json.RawMessage("{}")
 
 func (l *LogEntry) ValidateAndNormalize() error {
 	if l.Service == "" {
@@ -57,7 +66,10 @@ func (l *LogEntry) ValidateAndNormalize() error {
 		return ErrEmptyMessage
 	}
 
-	if !l.Level.IsValid() {
+	l.Level = l.Level.Normalize()
+	switch l.Level {
+	case LevelDebug, LevelInfo, LevelWarn, LevelError, LevelFatal:
+	default:
 		return ErrInvalidLevel
 	}
 
@@ -66,12 +78,44 @@ func (l *LogEntry) ValidateAndNormalize() error {
 	}
 
 	if len(l.Metadata) == 0 {
-		l.Metadata = json.RawMessage("{}")
+		l.Metadata = emptyMetadata
 	}
 
-	l.Level = l.Level.Normalize()
-
 	return nil
+}
+
+type Cursor struct {
+	Timestamp time.Time
+	ID        uuid.UUID
+}
+
+func EncodeCursor(ts time.Time, id uuid.UUID) string {
+	raw := ts.UTC().Format(time.RFC3339Nano) + "|" + id.String()
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func DecodeCursor(s string) (*Cursor, error) {
+	b, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return nil, err
+	}
+
+	tsStr, idStr, ok := strings.Cut(string(b), "|")
+	if !ok {
+		return nil, ErrInvalidCursorFormat
+	}
+
+	ts, err := time.Parse(time.RFC3339Nano, tsStr)
+	if err != nil {
+		return nil, err
+	}
+
+	id, err := uuid.Parse(idStr)
+	if err != nil {
+		return nil, err
+	}
+
+	return &Cursor{Timestamp: ts, ID: id}, nil
 }
 
 type SearchFilter struct {
@@ -80,7 +124,7 @@ type SearchFilter struct {
 	Query   string
 	From    *time.Time
 	To      *time.Time
-	Cursor  uuid.UUID
+	Cursor  *Cursor
 	Limit   int
 }
 
@@ -91,12 +135,13 @@ type SearchResult struct {
 }
 
 func (s *SearchFilter) ValidateAndNormalize() error {
+	s.Level = s.Level.Normalize()
 	if s.Level != "" {
-		if !s.Level.IsValid() {
+		switch s.Level {
+		case LevelDebug, LevelInfo, LevelWarn, LevelError, LevelFatal:
+		default:
 			return ErrInvalidLevel
 		}
-
-		s.Level = s.Level.Normalize()
 	}
 
 	if s.Limit <= 0 {

@@ -49,29 +49,36 @@ SELECT
 FROM pg_stat_user_tables
 WHERE relname = 'logs';
 
--- Grab a realistic cursor UUID ~500 rows deep for cursor-based EXPLAIN plans.
-SELECT COALESCE(
-    (SELECT id FROM logs ORDER BY id DESC OFFSET 500 LIMIT 1),
-    'ffffffff-ffff-7fff-bfff-ffffffffffff'::uuid
-) AS sample_cursor \gset
+-- Grab a realistic composite cursor (timestamp, id) ~500 rows deep for EXPLAIN plans.
+SELECT
+    COALESCE(c.timestamp, NOW()) AS sample_cursor_ts,
+    COALESCE(c.id, 'ffffffff-ffff-7fff-bfff-ffffffffffff'::uuid) AS sample_cursor_id
+FROM (SELECT 1) AS dummy
+LEFT JOIN LATERAL (
+    SELECT timestamp, id
+    FROM logs
+    ORDER BY timestamp DESC, id DESC
+    OFFSET 500
+    LIMIT 1
+) c ON true \gset
 
 \echo '======================================================================'
-\echo '3. EXPLAIN: Simple pagination (ORDER BY id DESC LIMIT 51)'
+\echo '3. EXPLAIN: Simple pagination (ORDER BY timestamp DESC, id DESC LIMIT 51)'
 \echo '======================================================================'
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT id, timestamp, ingested_at, level, service, message, metadata
 FROM logs
-ORDER BY id DESC
+ORDER BY timestamp DESC, id DESC
 LIMIT 51;
 
 \echo '======================================================================'
-\echo '4. EXPLAIN: Cursor pagination (id < cursor ORDER BY id DESC LIMIT 51)'
+\echo '4. EXPLAIN: Composite cursor pagination ((timestamp, id) < cursor)'
 \echo '======================================================================'
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT id, timestamp, ingested_at, level, service, message, metadata
 FROM logs
-WHERE id < :'sample_cursor'::uuid
-ORDER BY id DESC
+WHERE (timestamp, id) < (:'sample_cursor_ts'::timestamptz, :'sample_cursor_id'::uuid)
+ORDER BY timestamp DESC, id DESC
 LIMIT 51;
 
 \echo '======================================================================'
@@ -82,7 +89,7 @@ SELECT id, timestamp, ingested_at, level, service, message, metadata
 FROM logs
 WHERE service = 'billing'
   AND level = 'ERROR'
-ORDER BY id DESC
+ORDER BY timestamp DESC, id DESC
 LIMIT 51;
 
 \echo '======================================================================'
@@ -95,7 +102,7 @@ WHERE service = 'billing'
   AND level = 'ERROR'
   AND timestamp >= NOW() - INTERVAL '48 hours'
   AND timestamp <= NOW()
-ORDER BY id DESC
+ORDER BY timestamp DESC, id DESC
 LIMIT 51;
 
 \echo '======================================================================'
@@ -105,7 +112,7 @@ EXPLAIN (ANALYZE, BUFFERS)
 SELECT id, timestamp, ingested_at, level, service, message, metadata
 FROM logs
 WHERE message_tsv @@ websearch_to_tsquery('simple', 'timeout stripe')
-ORDER BY id DESC
+ORDER BY timestamp DESC, id DESC
 LIMIT 51;
 
 \echo '======================================================================'
@@ -119,6 +126,6 @@ WHERE service = 'billing'
   AND message_tsv @@ websearch_to_tsquery('simple', 'timeout stripe')
   AND timestamp >= NOW() - INTERVAL '7 days'
   AND timestamp <= NOW()
-  AND id < :'sample_cursor'::uuid
-ORDER BY id DESC
+  AND (timestamp, id) < (:'sample_cursor_ts'::timestamptz, :'sample_cursor_id'::uuid)
+ORDER BY timestamp DESC, id DESC
 LIMIT 51;

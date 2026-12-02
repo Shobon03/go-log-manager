@@ -123,11 +123,12 @@ func buildMetadata(rng *rand.Rand, service, level string) []byte {
 	case "api-gateway":
 		meta["method"] = httpMethods[rng.IntN(len(httpMethods))]
 		meta["path"] = paths[rng.IntN(len(paths))]
-		if level == "ERROR" {
+		switch level {
+		case "ERROR":
 			meta["status"] = 500 + rng.IntN(4)
-		} else if level == "WARN" {
+		case "WARN":
 			meta["status"] = 429
-		} else {
+		default:
 			meta["status"] = 200
 		}
 	case "billing", "payment-service":

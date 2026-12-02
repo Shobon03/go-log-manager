@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"go-log-manager/internal/domain"
@@ -9,14 +10,14 @@ import (
 	"log/slog"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
-	"uuid"
 
 	"github.com/goccy/go-json"
 )
 
 type LogEnqueuer interface {
-	Enqueue(entry domain.LogEntry) error
+	EnqueueBatch(entries []domain.LogEntry) error
 }
 
 type LogSearcher interface {
@@ -40,11 +41,31 @@ var (
 	ErrInvalidJSONObject  = errors.New("invalid json object")
 )
 
+const maxBodyBytes = 1 << 20
+
+var bufPool = sync.Pool{
+	New: func() any {
+		return bytes.NewBuffer(make([]byte, 0, 32*1024))
+	},
+}
+
 func decodeJSON[T any](w http.ResponseWriter, r *http.Request) (T, error) {
 	var t T
 
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-	dec := json.NewDecoder(r.Body)
+	buf := bufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 256*1024 {
+			bufPool.Put(buf)
+		}
+	}()
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	if _, err := buf.ReadFrom(r.Body); err != nil {
+		return t, ErrInvalidJSONPayload
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(buf.Bytes()))
 	dec.DisallowUnknownFields()
 
 	if err := dec.Decode(&t); err != nil {
@@ -72,19 +93,19 @@ func (h *Handler) handleIngest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	for _, entry := range entries {
-		err := h.enqueuer.Enqueue(entry)
-		if err != nil {
-			if errors.Is(err, ingest.ErrQueueFull) {
-				http.Error(w, err.Error(), http.StatusTooManyRequests)
-				return
-			}
-
-			if errors.Is(err, ingest.ErrIngestorClosed) {
-				http.Error(w, err.Error(), http.StatusServiceUnavailable)
-				return
-			}
+	if err := h.enqueuer.EnqueueBatch(entries); err != nil {
+		if errors.Is(err, ingest.ErrQueueFull) {
+			http.Error(w, err.Error(), http.StatusTooManyRequests)
+			return
 		}
+
+		if errors.Is(err, ingest.ErrIngestorClosed) {
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
 	}
 
 	w.WriteHeader(http.StatusAccepted)
@@ -118,8 +139,8 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 		filter.To = &to
 	}
 
-	if q.Get("cursor") != "" {
-		cursor, err := uuid.Parse(q.Get("cursor"))
+	if raw := q.Get("cursor"); raw != "" {
+		cursor, err := domain.DecodeCursor(raw)
 		if err != nil {
 			http.Error(w, "invalid 'cursor'", http.StatusBadRequest)
 			return
@@ -143,16 +164,43 @@ func (h *Handler) handleSearch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	result, err := h.searcher.Search(r.Context(), filter)
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+
+	result, err := h.searcher.Search(ctx, filter)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			slog.Warn("search logs timed out", "service", filter.Service, "level", filter.Level)
+			http.Error(w, "search timeout", http.StatusGatewayTimeout)
+			return
+		}
+
+		if errors.Is(err, context.Canceled) {
+			return
+		}
+
 		slog.Error("failed to search logs", "err", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+
+	buf := bufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 256*1024 {
+			bufPool.Put(buf)
+		}
+	}()
+
+	if err := json.NewEncoder(buf).Encode(result); err != nil {
+		slog.Error("failed to encode search result", "err", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
-	_ = json.NewEncoder(w).Encode(result)
+	_, _ = w.Write(buf.Bytes())
 }
 
 func (h *Handler) Routes() http.Handler {

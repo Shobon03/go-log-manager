@@ -6,6 +6,7 @@ import (
 	"go-log-manager/internal/domain"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,7 +15,9 @@ type BatchInserter interface {
 }
 
 type Ingestor struct {
-	queue         chan domain.LogEntry
+	queue         chan []domain.LogEntry
+	maxQueueLogs  int64
+	queuedLogs    atomic.Int64
 	numWorkers    int
 	batchSize     int
 	flushInterval time.Duration
@@ -25,14 +28,15 @@ type Ingestor struct {
 }
 
 var (
-	ErrQueueFull      = errors.New("")
-	ErrIngestorClosed = errors.New("")
+	ErrQueueFull      = errors.New("ingest queue full")
+	ErrIngestorClosed = errors.New("ingestor closed")
 )
 
-func NewIngestor(inserter BatchInserter, queueSize, numWorkers, batchSize int, flushInterval time.Duration) *Ingestor {
-	queue := make(chan domain.LogEntry, queueSize)
+func NewIngestor(inserter BatchInserter, maxQueueLogs, numWorkers, batchSize int, flushInterval time.Duration) *Ingestor {
+	queue := make(chan []domain.LogEntry, max(1024, maxQueueLogs/10))
 	return &Ingestor{
 		queue:         queue,
+		maxQueueLogs:  int64(maxQueueLogs),
 		numWorkers:    numWorkers,
 		batchSize:     batchSize,
 		flushInterval: flushInterval,
@@ -40,7 +44,11 @@ func NewIngestor(inserter BatchInserter, queueSize, numWorkers, batchSize int, f
 	}
 }
 
-func (i *Ingestor) Enqueue(entry domain.LogEntry) error {
+func (i *Ingestor) EnqueueBatch(entries []domain.LogEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 
@@ -48,10 +56,23 @@ func (i *Ingestor) Enqueue(entry domain.LogEntry) error {
 		return ErrIngestorClosed
 	}
 
+	n := int64(len(entries))
+	for {
+		cur := i.queuedLogs.Load()
+		if cur+n > i.maxQueueLogs {
+			return ErrQueueFull
+		}
+
+		if i.queuedLogs.CompareAndSwap(cur, cur+n) {
+			break
+		}
+	}
+
 	select {
-	case i.queue <- entry:
+	case i.queue <- entries:
 		return nil
 	default:
+		i.queuedLogs.Add(-n)
 		return ErrQueueFull
 	}
 }
@@ -75,7 +96,7 @@ func (i *Ingestor) worker(id int) {
 
 	for {
 		select {
-		case entry, ok := <-i.queue:
+		case entries, ok := <-i.queue:
 			if !ok {
 				if len(batch) > 0 {
 					i.flush(id, batch)
@@ -83,16 +104,17 @@ func (i *Ingestor) worker(id int) {
 
 				return
 			}
-			if ok {
-				batch = append(batch, entry)
-				if len(batch) >= i.batchSize {
-					i.flush(id, batch)
 
-					clear(batch)
-					batch = batch[:0]
+			i.queuedLogs.Add(-int64(len(entries)))
+			batch = append(batch, entries...)
 
-					ticker.Reset(i.flushInterval)
-				}
+			if len(batch) >= i.batchSize {
+				i.flush(id, batch)
+
+				clear(batch)
+				batch = batch[:0]
+
+				ticker.Reset(i.flushInterval)
 			}
 		case <-ticker.C:
 			if len(batch) > 0 {

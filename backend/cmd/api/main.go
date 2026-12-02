@@ -34,7 +34,7 @@ func main() {
 	defer db.Close()
 
 	repo := storage.NewLogRepository(db)
-	ingestor := ingest.NewIngestor(repo, 10_000, 4, 500, 500*time.Millisecond)
+	ingestor := ingest.NewIngestor(repo, 50_000, 4, 2_000, 500*time.Millisecond)
 	ingestor.Start()
 
 	h := handler.NewHandler(ingestor, repo)
